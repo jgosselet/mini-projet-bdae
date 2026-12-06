@@ -1,0 +1,66 @@
+alloy:
+  extraEnv:
+    - name: PROMETHEUS_USERNAME
+      helm template alloy grafana/alloy -f observability/alloy-values.yaml > $nullvalueFrom:
+        secretKeyRef:
+          name: grafana-cloud-secret
+          key: PROMETHEUS_USERNAME
+    - name: PROMETHEUS_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: grafana-cloud-secret
+          key: PROMETHEUS_PASSWORD
+  configMap:
+    content: |
+      // 1. Découverte des pods Kubernetes dans le cluster
+      discovery.kubernetes "pods" {
+        role = "pod"
+      }
+
+      // 2. Filtrage sur les pods sentiment-api (port 8000, chemin /metrics)
+      discovery.relabel "sentiment_api" {
+        targets = discovery.kubernetes.pods.targets
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app"]
+          regex         = "sentiment-api"
+          action        = "keep"
+        }
+        rule {
+          source_labels = ["__address__"]
+          regex         = "([^:]+)(?::\\d+)?"
+          replacement   = "$1:8000"
+          target_label  = "__address__"
+        }
+      }
+
+      // 3. Collecte (scraping) de l'endpoint /metrics toutes les 15s
+      prometheus.scrape "api_metrics" {
+        targets         = discovery.relabel.sentiment_api.output
+        metrics_path    = "/metrics"
+        scrape_interval = "15s"
+        forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+      }
+
+      // 4. Collecte des métriques de base des conteneurs (CPU / Mémoire via cAdvisor)
+      prometheus.scrape "kubelet_cadvisor" {
+        targets           = [{"__address__" = "kubernetes.default.svc:443"}]
+        scheme            = "https"
+        metrics_path      = "/metrics/cadvisor"
+        bearer_token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+        tls_config {
+          insecure_skip_verify = true
+        }
+        scrape_interval = "30s"
+        forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+      }
+
+      // 5. Envoi vers Grafana Cloud
+      prometheus.remote_write "grafana_cloud" {
+        endpoint {
+          url = "https://prometheus-prod-72-prod-eu-west-4.grafana.net/api/prom/push"
+          basic_auth {
+            username = env("PROMETHEUS_USERNAME")
+            password = env("PROMETHEUS_PASSWORD")
+          }
+        }
+      }
